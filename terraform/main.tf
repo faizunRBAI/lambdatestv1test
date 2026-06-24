@@ -90,11 +90,7 @@ resource "aws_lambda_permission" "function_url_invoke" {
   action        = "lambda:InvokeFunction"
   function_name = aws_lambda_function.app.function_name
   principal     = "*"
-  condition {
-    test     = "StringEquals"
-    variable = "lambda:FunctionUrlAuthType"
-    values   = ["NONE"]
-  }
+
   depends_on = [aws_lambda_function_url.function_url]
 }
 # Permission allowing public invocation via the Function URL.
