@@ -136,26 +136,28 @@ jobs:
           echo "Function URL: ${FUNCTION_URL}"
 
       - name: Self-verify deployment
+        shell: bash
         run: |-
           FUNCTION_URL="${{ steps.get_url.outputs.function_url }}"
           HEALTH_URL="${FUNCTION_URL}health/"
 
-          echo "Waiting for Lambda and IAM policy propagation..."
-          sleep 30
+          echo "Waiting for Lambda + IAM resource-policy propagation..."
+          sleep 45
 
           echo "Hitting health endpoint: ${HEALTH_URL}"
-          for i in 1 2 3 4 5; do
-            HTTP_CODE=$(curl -s -o /tmp/health_response.txt -w "%{http_code}" "${HEALTH_URL}")
+          for i in $(seq 1 12); do
+            HTTP_CODE=$(curl -s -o /tmp/health_response.txt -w "%{http_code}" "${HEALTH_URL}" || echo "000")
             echo "Attempt ${i}: HTTP ${HTTP_CODE}"
-            cat /tmp/health_response.txt
-            echo ""
+            cat /tmp/health_response.txt; echo ""
             if [ "${HTTP_CODE}" -ge 200 ] && [ "${HTTP_CODE}" -lt 400 ]; then
-              echo " Health check passed with HTTP ${HTTP_CODE}"
+              echo "Health check passed with HTTP ${HTTP_CODE}"
               exit 0
             fi
-            echo "Not ready yet, retrying in 10s..."
-            sleep 10
+            if [ "${HTTP_CODE}" = "403" ]; then
+              echo "403 — resource policy not propagated yet, retrying..."
+            fi
+            sleep 15
           done
 
-          echo " Health check failed after 5 attempts. Deployment verification failed."
+          echo "Health check failed after 12 attempts. Deployment verification failed."
           exit 1
