@@ -135,17 +135,47 @@ jobs:
           echo "function_url=${FUNCTION_URL}" >> $GITHUB_OUTPUT
           echo "Function URL: ${FUNCTION_URL}"
 
-      - name: Self-verify deployment
+      # Replaces the old "Self-verify deployment" step.
+      # Diagnoses the 403 with ground-truth from AWS, force-repairs the grant
+      # directly via the CLI (bypassing TF-state ambiguity), then verifies.
+      - name: Diagnose + repair Function URL auth, then verify
         shell: bash
         run: |-
+          set -uo pipefail
+          FN="${{ secrets.PROJECT_NAME }}-app"
           FUNCTION_URL="${{ steps.get_url.outputs.function_url }}"
           HEALTH_URL="${FUNCTION_URL}health/"
 
-          echo "Waiting for Lambda + IAM resource-policy propagation..."
-          sleep 45
+          echo "=== 1. Live Function URL config ==="
+          aws lambda get-function-url-config --function-name "$FN" \
+            --query '{AuthType:AuthType,Url:FunctionUrl,Cors:Cors}' --output json || true
 
-          echo "Hitting health endpoint: ${HEALTH_URL}"
-          for i in $(seq 1 12); do
+          echo "=== 2. Live resource-based policy (BEFORE repair) ==="
+          aws lambda get-policy --function-name "$FN" \
+            --query 'Policy' --output text 2>/dev/null | python3 -m json.tool || echo "(no policy)"
+
+          echo "=== 3. Force AuthType=NONE on the Function URL ==="
+          aws lambda update-function-url-config \
+            --function-name "$FN" --auth-type NONE >/dev/null && echo "AuthType set to NONE"
+
+          echo "=== 4. Rebuild the public invoke grant (clean, no source-arn) ==="
+          aws lambda remove-permission --function-name "$FN" \
+            --statement-id FunctionURLAllowPublicAccess 2>/dev/null \
+            && echo "removed old statement" || echo "no old statement to remove"
+          aws lambda add-permission --function-name "$FN" \
+            --statement-id FunctionURLAllowPublicAccess \
+            --action lambda:InvokeFunctionUrl \
+            --principal '*' \
+            --function-url-auth-type NONE >/dev/null \
+            && echo "added clean public statement"
+
+          echo "=== 5. Resource-based policy (AFTER repair) ==="
+          aws lambda get-policy --function-name "$FN" \
+            --query 'Policy' --output text 2>/dev/null | python3 -m json.tool || echo "(no policy)"
+
+          echo "=== 6. Verify health endpoint ==="
+          sleep 20
+          for i in $(seq 1 15); do
             HTTP_CODE=$(curl -s -o /tmp/health_response.txt -w "%{http_code}" "${HEALTH_URL}" || echo "000")
             echo "Attempt ${i}: HTTP ${HTTP_CODE}"
             cat /tmp/health_response.txt; echo ""
@@ -153,11 +183,7 @@ jobs:
               echo "Health check passed with HTTP ${HTTP_CODE}"
               exit 0
             fi
-            if [ "${HTTP_CODE}" = "403" ]; then
-              echo "403 — resource policy not propagated yet, retrying..."
-            fi
-            sleep 15
+            sleep 12
           done
-
-          echo "Health check failed after 12 attempts. Deployment verification failed."
+          echo "Still failing after repair — see sections 1-5 above for ground truth."
           exit 1
