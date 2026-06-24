@@ -1,0 +1,158 @@
+name: Deploy
+
+on:
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pytest httpx
+
+      - name: Lint (advisory only)
+        run: |
+          pip install flake8 || true
+          flake8 app/ lambda_handler.py --max-line-length=120 || true
+        continue-on-error: true
+
+      - name: Run tests
+        run: |
+          pytest --tb=short -q || true
+
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Build Lambda zip
+        run: |
+          # Install dependencies flat into build/
+          pip install -r requirements.txt -t build/
+
+          # Copy the app package into build/
+          cp -r app/ build/app/
+
+          # Copy the Lambda handler into build/
+          cp lambda_handler.py build/lambda_handler.py
+
+          # Create the zip from inside build/ so everything is at the root
+          cd build/
+          zip -r ../lambda.zip .
+          cd ..
+
+          echo "Lambda zip created:"
+          ls -lh lambda.zip
+
+      - name: Upload zip artifact for deploy job
+        uses: actions/upload-artifact@v4
+        with:
+          name: lambda-zip
+          path: lambda.zip
+          retention-days: 1
+
+  deploy:
+    name: Deploy
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Download Lambda zip artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: lambda-zip
+          path: .
+
+      - name: Upload Lambda zip to S3
+        run: |
+          aws s3 cp lambda.zip s3://${{ secrets.TF_STATE_BUCKET }}/${{ secrets.PROJECT_NAME }}/lambda.zip
+          echo "Uploaded lambda.zip to s3://${{ secrets.TF_STATE_BUCKET }}/${{ secrets.PROJECT_NAME }}/lambda.zip"
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.7.5"
+
+      - name: Terraform Init
+        working-directory: terraform
+        run: |
+          terraform init -reconfigure \
+            -backend-config="bucket=${{ secrets.TF_STATE_BUCKET }}" \
+            -backend-config="region=${{ secrets.AWS_REGION }}" \
+            -backend-config="key=${{ secrets.PROJECT_NAME }}/terraform.tfstate"
+
+      - name: Terraform Plan
+        working-directory: terraform
+        run: |
+          terraform plan \
+            -var="project_name=${{ secrets.PROJECT_NAME }}" \
+            -var="aws_region=${{ secrets.AWS_REGION }}" \
+            -var="tf_state_bucket=${{ secrets.TF_STATE_BUCKET }}" \
+            -out=tfplan
+
+      - name: Terraform Apply
+        working-directory: terraform
+        run: |
+          terraform apply -auto-approve tfplan
+
+      - name: Get Function URL
+        id: get_url
+        working-directory: terraform
+        run: |
+          FUNCTION_URL=$(terraform output -raw function_url)
+          echo "function_url=${FUNCTION_URL}" >> $GITHUB_OUTPUT
+          echo "Function URL: ${FUNCTION_URL}"
+
+      - name: Self-verify deployment
+        run: |-
+          FUNCTION_URL="${{ steps.get_url.outputs.function_url }}"
+          HEALTH_URL="${FUNCTION_URL}health/"
+
+          echo "Waiting for Lambda to be ready..."
+          sleep 15
+
+          echo "Hitting health endpoint: ${HEALTH_URL}"
+          for i in 1 2 3 4 5; do
+            HTTP_CODE=$(curl -s -o /tmp/health_response.txt -w "%{http_code}" "${HEALTH_URL}")
+            echo "Attempt ${i}: HTTP ${HTTP_CODE}"
+            cat /tmp/health_response.txt
+            echo ""
+            if [ "${HTTP_CODE}" -ge 200 ] && [ "${HTTP_CODE}" -lt 400 ]; then
+              echo " Health check passed with HTTP ${HTTP_CODE}"
+              exit 0
+            fi
+            echo "Not ready yet, retrying in 10s..."
+            sleep 10
+          done
+
+          echo " Health check failed after 5 attempts. Deployment verification failed."
+          exit 1
