@@ -86,19 +86,20 @@ resource "aws_lambda_function_url" "function_url" {
   }
 }
 
-# Permission allowing anyone to invoke via the Function URL.
-# source_arn must reference the function_url's ARN so that AWS correctly
-# scopes this resource-based policy to the Function URL invocation path;
-# without it the URL returns 403 even with authorization_type = "NONE".
-# Referencing the attribute also gives Terraform an implicit depends_on so
-# the permission is always created after the Function URL exists.
+# Permission allowing public invocation via the Function URL.
+# For authorization_type = "NONE" with principal = "*", the policy must have
+# NO source_arn. Any source_arn injects an ArnLike condition into the
+# resource-based policy; HTTP requests via a Function URL carry no SourceArn
+# in their invocation context, so they can never satisfy that condition and
+# AWS returns 403 on every call. The explicit depends_on preserves ordering.
 resource "aws_lambda_permission" "function_url_public" {
   statement_id           = "FunctionURLAllowPublicAccess"
   action                 = "lambda:InvokeFunctionUrl"
   function_name          = aws_lambda_function.app.function_name
   principal              = "*"
   function_url_auth_type = "NONE"
-  source_arn             = aws_lambda_function_url.function_url.function_arn
+
+  depends_on = [aws_lambda_function_url.function_url]
 }
 
 output "function_url" {
