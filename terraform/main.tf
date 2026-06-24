@@ -85,7 +85,18 @@ resource "aws_lambda_function_url" "function_url" {
     max_age           = 86400
   }
 }
-
+resource "aws_lambda_permission" "function_url_invoke" {
+  statement_id  = "FunctionURLAllowInvoke"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.app.function_name
+  principal     = "*"
+  condition {
+    test     = "StringEquals"
+    variable = "lambda:FunctionUrlAuthType"
+    values   = ["NONE"]
+  }
+  depends_on = [aws_lambda_function_url.function_url]
+}
 # Permission allowing public invocation via the Function URL.
 # For authorization_type = "NONE" with principal = "*", the policy must have
 # NO source_arn. Any source_arn injects an ArnLike condition into the
