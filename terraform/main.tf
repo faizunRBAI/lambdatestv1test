@@ -4,6 +4,10 @@ terraform {
       source  = "hashicorp/aws"
       version = "~> 5.0"
     }
+    time = {
+      source  = "hashicorp/time"
+      version = "~> 0.11"
+    }
   }
   backend "s3" {}
 }
@@ -85,20 +89,25 @@ resource "aws_lambda_function_url" "function_url" {
     max_age           = 86400
   }
 }
-resource "aws_lambda_permission" "function_url_invoke" {
-  statement_id  = "FunctionURLAllowInvoke"
-  action        = "lambda:InvokeFunction"
-  function_name = aws_lambda_function.app.function_name
-  principal     = "*"
 
-  depends_on = [aws_lambda_function_url.function_url]
-}
 # Permission allowing public invocation via the Function URL.
 # For authorization_type = "NONE" with principal = "*", the policy must have
 # NO source_arn. Any source_arn injects an ArnLike condition into the
 # resource-based policy; HTTP requests via a Function URL carry no SourceArn
 # in their invocation context, so they can never satisfy that condition and
-# AWS returns 403 on every call. The explicit depends_on preserves ordering.
+# AWS returns 403 on every call.
+#
+# ignore_changes[source_arn] prevents Terraform from destroy/recreating this
+# permission on every apply. The destroy/recreate cycle leaves a propagation
+# gap during which the Function URL has no valid grant, which (combined with
+# eventual-consistency lag) is what made the post-deploy health check 403.
+#
+# NOTE: if the live permission currently carries a source_arn, clear it ONCE
+# before this ignore_changes takes effect:
+#   aws lambda remove-permission \
+#     --function-name <project_name>-app \
+#     --statement-id FunctionURLAllowPublicAccess
+# then re-run the deploy.
 resource "aws_lambda_permission" "function_url_public" {
   statement_id           = "FunctionURLAllowPublicAccess"
   action                 = "lambda:InvokeFunctionUrl"
@@ -106,7 +115,19 @@ resource "aws_lambda_permission" "function_url_public" {
   principal              = "*"
   function_url_auth_type = "NONE"
 
+  lifecycle {
+    ignore_changes = [source_arn]
+  }
+
   depends_on = [aws_lambda_function_url.function_url]
+}
+
+# Give the resource-based policy time to propagate to the Function URL
+# invocation path before the workflow verifies the endpoint. IAM policy
+# propagation is eventually consistent and can lag past apply completion.
+resource "time_sleep" "wait_for_permission" {
+  depends_on      = [aws_lambda_permission.function_url_public]
+  create_duration = "60s"
 }
 
 output "function_url" {
